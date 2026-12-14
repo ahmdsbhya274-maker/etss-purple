@@ -15,147 +15,113 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      # The signing fingerprint registered in Google Cloud (OAuth Android clients).
+      # The APK must be signed with the key that has THIS SHA-1.
+      EXPECTED_SHA1: "59:25:99:CC:0E:DD:B2:1B:AA:C6:B6:39:13:F4:81:2B:9A:E2:34:F0"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # Finds the Flutter project automatically (works whether pubspec.yaml is at
-      # the repo root or inside src/<name>/ETSS).
-      # لو المشروع مرفوع على GitHub كملف ZIP (من غير ما يتفك)، الخطوة دي بتفكه لوحدها.
+      # Finds the Flutter project. Works when pubspec.yaml is at the repo root,
+      # inside a sub-folder, or inside a .zip uploaded to the repo (the zip is
+      # unpacked into _extracted/). If there is no project at all (e.g. a commit
+      # that only deleted a zip) the job ends green and skips the build.
       - name: Locate Flutter project
+        id: locate
         shell: bash
         run: |
           set -eu
-          echo "Repo contents:"; ls -la
-          find_app() {
-            while IFS= read -r f; do
-              d=$(cd "$(dirname "$f")" && pwd)
-              if [ -d "$d/android" ] && grep -q "^flutter:" "$f"; then echo "$d"; return 0; fi
-            done < <(find . -name pubspec.yaml -not -path '*/build/*' -not -path '*/node_modules/*' -not -path './.git/*' -printf '%d %p\n' | sort -n | cut -d' ' -f2-)
-            return 0
+          find_projects() {
+            find . -name pubspec.yaml \
+              -not -path '*/.*' -not -path '*/build/*' \
+              -not -path '*/node_modules/*' -not -path '*/__MACOSX/*' -print0 |
+            while IFS= read -r -d '' f; do
+              d=$(dirname "$f")
+              if [ -d "$d/android" ] && grep -q '^flutter:' "$f"; then
+                echo "$d"
+              fi
+            done
           }
-          APP_DIR=$(find_app)
-          if [ -z "$APP_DIR" ]; then
-            ZIP=$(find . -maxdepth 3 -iname '*.zip' -not -path './.git/*' | head -n1 || true)
-            if [ -n "$ZIP" ]; then
-              echo "No project folder found; extracting: $ZIP"
-              mkdir -p _extracted
-              unzip -q -o "$ZIP" -d _extracted
-              APP_DIR=$(find_app)
-            fi
+
+          CANDIDATES=$(find_projects || true)
+
+          if [ -z "$CANDIDATES" ]; then
+            echo "No pubspec.yaml in the repo; looking for zip files..."
+            n=0
+            while IFS= read -r -d '' z; do
+              n=$((n+1))
+              echo "Unpacking: $z"
+              mkdir -p "_extracted/$n"
+              unzip -q -o "$z" -d "_extracted/$n" || echo "Could not unzip $z"
+            done < <(find . -maxdepth 2 -iname '*.zip' -not -path './.git/*' -not -path './_extracted/*' -print0)
+            CANDIDATES=$(find_projects || true)
           fi
-          if [ -z "$APP_DIR" ]; then
-            echo "::error::No Flutter project (pubspec.yaml + android/) found, and no ZIP to extract. Files in repo:"
-            find . -maxdepth 4 -not -path './.git/*' | head -80
-            exit 1
+
+          if [ -z "$CANDIDATES" ]; then
+            echo "::warning::No Flutter project (pubspec.yaml + android/) found. Skipping build."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+
+          # Prefer the project whose path mentions this repo's edition (red/purple).
+          EDITION=$(echo "${GITHUB_REPOSITORY#*/}" | tr 'A-Z' 'a-z' | sed 's/^etss[-_]*//')
+          PICK=""
+          if [ -n "$EDITION" ]; then
+            PICK=$(echo "$CANDIDATES" | grep -i -- "$EDITION" | head -n1 || true)
+          fi
+          [ -z "$PICK" ] && PICK=$(echo "$CANDIDATES" | awk '{print length, $0}' | sort -n | head -n1 | cut -d' ' -f2-)
+
+          APP_DIR=$(cd "$PICK" && pwd)
           echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+          echo "found=true" >> "$GITHUB_OUTPUT"
           echo "Flutter project: $APP_DIR"
 
       - name: Set up Java 17
+        if: steps.locate.outputs.found == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      # The project's pubspec.lock needs Flutter >= 3.44; the latest stable also
-      # satisfies the Android toolchain used here (AGP 9.3.1 / Gradle 9.5.0 / KGP 2.4.20).
+      # Pinned to the exact version your earlier runs used (3.50.3), so a new
+      # Flutter release can never break the build overnight. To upgrade, change
+      # the number here on purpose.
       - name: Set up Flutter
+        if: steps.locate.outputs.found == 'true'
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: "3.50.3"
           cache: true
 
       - name: Flutter version
+        if: steps.locate.outputs.found == 'true'
         run: flutter --version
 
+      # Caches downloaded dependencies between runs, which is what avoids most
+      # "429 Too Many Requests" errors from Maven Central after the first success.
       - name: Set up Gradle
+        if: steps.locate.outputs.found == 'true'
         uses: gradle/actions/setup-gradle@v4
 
-      # ---- الحل الجذري لخطأ 429 Too Many Requests ----
-      # Maven Central بيرفض طلبات سيرفرات GitHub لما الزحمة تزيد. الخطوة دي بتخلّي
-      # Gradle يحمّل من نسخة جوجل الرسمية (mirror) قبل Maven Central، وبتزوّد
-      # عدد المحاولات والانتظار بين المحاولات. بتشتغل على كل المشاريع (حتى مشروع
-      # flutter_tools اللي بيتحمّل منه kotlin-dsl).
-      - name: Configure Gradle (mirror + retries)
+      # Makes Gradle itself retry slow/limited downloads (429 / timeouts) in the
+      # runner's home folder only; no project file is touched.
+      - name: Harden Gradle downloads
+        if: steps.locate.outputs.found == 'true'
         shell: bash
         run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.gradle/init.d"
-          cat > "$HOME/.gradle/init.d/00-central-mirror.gradle" <<'GRADLE'
-          // Rewrite the URL of existing Maven Central repos to Google's mirror (adds no new repos)
-          def MIRROR = 'https://maven-central.storage-download.googleapis.com/maven2/'
-          def fix = { repos ->
-              try {
-                  repos.all { repo ->
-                      if (repo instanceof MavenArtifactRepository) {
-                          def u = repo.url.toString()
-                          if (u.startsWith('https://repo.maven.apache.org/maven2') || u.startsWith('https://repo1.maven.org/maven2')) {
-                              try { repo.url = MIRROR } catch (Throwable t) { println "mirror skipped: ${t.message}" }
-                          }
-                      }
-                  }
-              } catch (Throwable t) { println "mirror hook skipped: ${t.message}" }
-          }
-          beforeSettings { st ->
-              fix(st.pluginManagement.repositories)
-              fix(st.buildscript.repositories)
-              try { fix(st.dependencyResolutionManagement.repositories) } catch (Throwable t) { }
-          }
-          beforeProject { p -> fix(p.buildscript.repositories) }
-          allprojects { fix(repositories) }
-          GRADLE
-          # شيل المسافات الزيادة اللي YAML بيضيفها قدام الأسطر
-          sed -i 's/^          //' "$HOME/.gradle/init.d/00-central-mirror.gradle"
+          mkdir -p "$HOME/.gradle"
           {
-            echo "systemProp.org.gradle.internal.repository.max.retries=10"
-            echo "systemProp.org.gradle.internal.repository.initial.backoff=3000"
             echo "systemProp.org.gradle.internal.http.connectionTimeout=120000"
             echo "systemProp.org.gradle.internal.http.socketTimeout=120000"
+            echo "systemProp.org.gradle.internal.repository.max.retries=8"
+            echo "systemProp.org.gradle.internal.repository.initial.backoff=2000"
           } >> "$HOME/.gradle/gradle.properties"
-          echo "--- init script ---"; cat "$HOME/.gradle/init.d/00-central-mirror.gradle"
-
-      # الحل لخطأ checkReleaseAarMetadata: مكتبات زي file_picker معمولة على Android 34
-      # بينما مكتباتها الداخلية محتاجة 35/36. بنرفع compileSdk لكل المكتبات إلى 36.
-      - name: Patch Android build (compileSdk 36 for plugins)
-        shell: bash
-        working-directory: ${{ env.APP_DIR }}
-        run: |
-          set -eu
-          F=android/build.gradle.kts
-          if [ ! -f "$F" ]; then echo "$F not found; skipping"; exit 0; fi
-          if grep -q ETSS-CI-COMPILESDK-FIX "$F"; then echo "already patched"; exit 0; fi
-          cat > /tmp/fix.kts <<'KTS'
-
-          // ETSS-CI-COMPILESDK-FIX
-          subprojects {
-              val forceCompileSdk: Project.() -> Unit = {
-                  if (name != "app") {
-                      try {
-                          val ext = extensions.findByName("android")
-                          val m = ext?.javaClass?.methods?.firstOrNull { it.name == "setCompileSdk" && it.parameterCount == 1 }
-                          if (m != null) {
-                              m.isAccessible = true
-                              m.invoke(ext, 36)
-                          }
-                      } catch (e: Exception) {
-                          println("compileSdk override skipped for $name: ${e.message}")
-                      }
-                  }
-              }
-              if (state.executed) {
-                  project.forceCompileSdk()
-              } else {
-                  afterEvaluate { project.forceCompileSdk() }
-              }
-          }
-          KTS
-          sed -i 's/^          //' /tmp/fix.kts
-          cat /tmp/fix.kts >> "$F"
-          echo "--- patched $F ---"; tail -n 30 "$F"
 
       - name: Restore release keystore (optional)
+        if: steps.locate.outputs.found == 'true'
         shell: bash
         working-directory: ${{ env.APP_DIR }}
         env:
@@ -164,7 +130,7 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.ETSS_KEY_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS || secrets.ETSS_KEY_ALIAS }}
         run: |
-          set -euo pipefail
+          set -eu
           if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > android/app/etss-release.p12
             {
@@ -172,16 +138,24 @@ jobs:
               echo "keyPassword=$KEY_PASSWORD"
               echo "keyAlias=${KEY_ALIAS:-etss-upload}"
             } > android/app/keystore.properties
-            echo "Release signing restored."
+            ACTUAL=$(keytool -list -v -storetype PKCS12 -keystore android/app/etss-release.p12 \
+              -storepass "$KEYSTORE_PASSWORD" -alias "${KEY_ALIAS:-etss-upload}" 2>/dev/null \
+              | grep -m1 'SHA1:' | sed 's/.*SHA1: *//' || true)
+            if [ "$ACTUAL" = "$EXPECTED_SHA1" ]; then
+              echo "Release signing restored; fingerprint matches the locked one."
+            else
+              rm -f android/app/etss-release.p12 android/app/keystore.properties
+              echo "::warning::The keystore in the secrets has a different SHA-1 (${ACTUAL:-unreadable}). Ignoring it and signing with the locked stable key so Google sign-in keeps working."
+            fi
           else
-            echo "No signing secrets: the APK will be signed with the debug key (installable)."
+            echo "No signing secrets: the APK will use the project's fixed stable key (installable)."
           fi
 
       - name: Get dependencies
+        if: steps.locate.outputs.found == 'true'
         shell: bash
         working-directory: ${{ env.APP_DIR }}
         run: |
-          set -euo pipefail
           for attempt in 1 2 3; do
             flutter pub get && exit 0
             echo "flutter pub get failed; retry $attempt/3"
@@ -189,54 +163,185 @@ jobs:
           done
           exit 1
 
+      # ROOT-CAUSE FIX for "CheckAarMetadata ... :file_picker is currently compiled
+      # against android-34". Flutter plugins carry their own compileSdk, and some
+      # (file_picker, ...) are older than what androidx.core 1.15 and
+      # flutter_plugin_android_lifecycle require (35/36). This raises every
+      # plugin's compileSdk to at least 36 (the app itself already uses 36),
+      # right after the packages are downloaded and before Gradle runs.
+      # It only ever raises a number, never lowers it, and is safe to repeat.
+      - name: Align plugins to compileSdk 36
+        if: steps.locate.outputs.found == 'true'
+        shell: bash
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+          from urllib.parse import urlparse, unquote
+
+          TARGET = 36
+          cfg_path = os.path.join('.dart_tool', 'package_config.json')
+          cfg = json.load(open(cfg_path, encoding='utf-8'))
+          base = os.path.dirname(os.path.abspath(cfg_path))
+
+          # compileSdk 34 | compileSdk = 34 | compileSdkVersion 34 | compileSdkVersion(34)
+          # compileSdkVersion "android-34" | compileSdkVersion = 'android-34'
+          pat = re.compile(r"(compileSdk(?:Version)?[ \t]*(?:=[ \t]*|\([ \t]*|[ \t]+))([\"']?)(android-)?(\d+)([\"']?)")
+
+          def bump(m):
+              n = int(m.group(4))
+              if n >= TARGET:
+                  return m.group(0)
+              return m.group(1) + m.group(2) + (m.group(3) or '') + str(TARGET) + m.group(5)
+
+          patched, report, bad = 0, [], []
+          for pkg in cfg['packages']:
+              uri = pkg['rootUri']
+              if uri.startswith('file:'):
+                  root = unquote(urlparse(uri).path)
+              else:
+                  root = os.path.normpath(os.path.join(base, uri))
+              for name in ('build.gradle', 'build.gradle.kts'):
+                  g = os.path.join(root, 'android', name)
+                  if not os.path.isfile(g):
+                      continue
+                  src = open(g, encoding='utf-8', errors='surrogateescape').read()
+                  new = pat.sub(bump, src)
+                  if new != src:
+                      open(g, 'w', encoding='utf-8', errors='surrogateescape').write(new)
+                      patched += 1
+                      report.append('patched  %s/%s' % (pkg['name'], name))
+                  vals = sorted({int(m.group(4)) for m in pat.finditer(new)})
+                  report.append('checked  %s/%s: compileSdk %s' % (pkg['name'], name, vals or 'inherited from Flutter'))
+                  if any(v < 35 for v in vals):
+                      bad.append(pkg['name'])
+
+          print('\n'.join(report))
+          print('Plugins patched: %d' % patched)
+          if bad:
+              print('::error::compileSdk still below 35 in: ' + ', '.join(sorted(set(bad))))
+              sys.exit(1)
+          PY
+
+      # Fast checks (seconds) that stop the job BEFORE the 5-minute Gradle build
+      # when something the build needs is missing.
+      - name: Pre-flight checks
+        if: steps.locate.outputs.found == 'true'
+        shell: bash
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -eu
+          fail=0
+          for f in android/app/build.gradle.kts android/settings.gradle.kts android/gradle/wrapper/gradle-wrapper.properties android/app/src/main/AndroidManifest.xml; do
+            [ -f "$f" ] || { echo "::error::Missing required file: $f"; fail=1; }
+          done
+          if grep -q 'etss-stable.p12' android/app/build.gradle.kts && [ ! -f android/app/etss-stable.p12 ]; then
+            echo "::error::android/app/etss-stable.p12 is missing (the build signs with it). Upload it with the project."
+            fail=1
+          fi
+          # The stable key must still carry the locked, Google-registered fingerprint.
+          STABLE=$(keytool -list -v -storetype PKCS12 -keystore android/app/etss-stable.p12 \
+            -storepass etss-stable-key 2>/dev/null | grep -m1 'SHA1:' | sed 's/.*SHA1: *//' || true)
+          if [ "$STABLE" != "$EXPECTED_SHA1" ]; then
+            echo "::error::etss-stable.p12 fingerprint is '${STABLE:-unreadable}', expected $EXPECTED_SHA1. Upload the original etss-stable.p12."
+            fail=1
+          else
+            echo "Stable key fingerprint OK: $STABLE"
+          fi
+          # Every declared asset folder/file must exist.
+          for a in $(grep -E '^\s+- assets/' pubspec.yaml | sed -E 's/^\s+- //'); do
+            [ -e "$a" ] || { echo "::error::pubspec asset missing: $a"; fail=1; }
+          done
+          # Dart gotcha: "cond?.7:.3" is read as a null-aware call, not a ternary.
+          if grep -rnE '\?\.[0-9]' lib --include=*.dart; then
+            echo "::error::Found '?.<digit>' (ternary written without a leading 0). Write 0.7 instead of .7 after '?'."
+            fail=1
+          fi
+          exit $fail
+
       - name: Analyze (informational)
+        if: steps.locate.outputs.found == 'true'
         working-directory: ${{ env.APP_DIR }}
         continue-on-error: true
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
 
       - name: Test (informational)
+        if: steps.locate.outputs.found == 'true'
         working-directory: ${{ env.APP_DIR }}
         continue-on-error: true
         run: flutter test
 
-      # يعيد المحاولة فقط لو الفشل سببه الشبكة (429 / timeout ...). أي خطأ تاني بيوقف فوراً.
+      # Retries ONLY on network errors (429 / timeouts). A real compile error
+      # fails immediately and shows its message instead of being retried 3 times.
       - name: Build release APK
+        if: steps.locate.outputs.found == 'true'
         shell: bash
         working-directory: ${{ env.APP_DIR }}
         run: |
-          set -uo pipefail
-          for attempt in 1 2 3; do
-            if [ "$attempt" -eq 3 ]; then
-              echo "::warning::Last attempt: disabling the mirror and using the default repositories"
-              rm -f "$HOME/.gradle/init.d/00-central-mirror.gradle"
+          for attempt in 1 2 3 4; do
+            set +e
+            flutter build apk --release --no-pub --target-platform android-arm,android-arm64 2>&1 | tee build.log
+            code=${PIPESTATUS[0]}
+            set -e
+            [ "$code" -eq 0 ] && exit 0
+            if grep -qiE "429|Too Many Requests|Could not GET|Could not resolve .*(timed out|timeout)|Connection (reset|timed out)|Read timed out|Premature end of Content-Length" build.log; then
+              echo "::warning::Network error on attempt $attempt/4; retrying in $((attempt * 60))s"
+              sleep $((attempt * 60))
+            else
+              echo "::error::Build failed with a non-network error. See the log above."
+              exit "$code"
             fi
-            flutter build apk --release --no-pub --target-platform android-arm,android-arm64 2>&1 | tee /tmp/build.log
-            rc=${PIPESTATUS[0]}
-            if [ "$rc" -eq 0 ]; then exit 0; fi
-            if ! grep -Eqi 'status code (4|5)[0-9][0-9]|Could not GET|Could not get resource|timed out|Connection (reset|refused)|Premature end of Content|SSLHandshake|UnknownHostException|Gradle threw an error while downloading' /tmp/build.log; then
-              echo "::error::Build failed for a non-network reason (see log above). Not retrying."
-              exit "$rc"
-            fi
-            echo "::warning::Build attempt $attempt failed because of the network. Retrying..."
-            sleep $((attempt * 30))
           done
-          echo "::error::Build failed after 3 attempts"
+          echo "::error::Build failed after 4 network retries."
           exit 1
 
       - name: Validate APK
+        if: steps.locate.outputs.found == 'true'
         shell: bash
         working-directory: ${{ env.APP_DIR }}
         run: |
-          set -euo pipefail
+          set -eu
           APK="build/app/outputs/flutter-apk/app-release.apk"
           test -s "$APK"
           ls -lh "$APK"
           sha256sum "$APK"
 
       - name: Upload APK
+        if: steps.locate.outputs.found == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: etss-release-${{ github.run_number }}
           path: ${{ env.APP_DIR }}/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
           retention-days: 14
+
+      # Informational only: it can never fail the build or block the upload.
+      # (keytool -printcert -jarfile cannot read modern v2/v3 APK signatures,
+      # and GitHub runs bash with pipefail, which is why the old step failed.)
+      - name: Show signing SHA-1 of the built APK
+        if: steps.locate.outputs.found == 'true'
+        continue-on-error: true
+        shell: bash {0}
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+          OUT=""
+          APKSIGNER=$(ls -d "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n1 || true)
+          if [ -n "$APKSIGNER" ]; then
+            OUT=$("$APKSIGNER" verify --print-certs "$APK" 2>&1 | grep -E "SHA-1|SHA-256" || true)
+          fi
+          if [ -z "$OUT" ] && [ -f android/app/etss-stable.p12 ] && ! [ -f android/app/keystore.properties ]; then
+            OUT=$(keytool -list -v -storetype PKCS12 -keystore android/app/etss-stable.p12 -storepass etss-stable-key 2>&1 | grep -E "SHA1|SHA256" | sed 's/^[[:space:]]*//' || true)
+          fi
+          norm() { tr -d ': ' | tr 'A-Z' 'a-z'; }
+          if [ -n "$OUT" ] && echo "$OUT" | norm | grep -q "$(echo "$EXPECTED_SHA1" | norm)"; then
+            STATUS="MATCHES the locked fingerprint registered in Google Cloud."
+          else
+            STATUS="Could not confirm a match with the locked fingerprint ($EXPECTED_SHA1)."
+          fi
+          {
+            echo "### Signing fingerprint"
+            echo "$STATUS"
+            if [ -n "$OUT" ]; then echo '```'; echo "$OUT"; echo '```'; else echo "Fingerprint could not be read; the APK itself was built and uploaded."; fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 0
