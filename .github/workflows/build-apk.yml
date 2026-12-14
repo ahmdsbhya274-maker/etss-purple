@@ -84,23 +84,27 @@ jobs:
           set -euo pipefail
           mkdir -p "$HOME/.gradle/init.d"
           cat > "$HOME/.gradle/init.d/00-central-mirror.gradle" <<'GRADLE'
+          // Rewrite the URL of existing Maven Central repos to Google's mirror (adds no new repos)
           def MIRROR = 'https://maven-central.storage-download.googleapis.com/maven2/'
-          def addMirror = { RepositoryHandler repos ->
-              repos.maven { repo ->
-                  repo.name = 'CentralMirror'
-                  repo.url = MIRROR
-              }
+          def fix = { repos ->
+              try {
+                  repos.all { repo ->
+                      if (repo instanceof MavenArtifactRepository) {
+                          def u = repo.url.toString()
+                          if (u.startsWith('https://repo.maven.apache.org/maven2') || u.startsWith('https://repo1.maven.org/maven2')) {
+                              try { repo.url = MIRROR } catch (Throwable t) { println "mirror skipped: ${t.message}" }
+                          }
+                      }
+                  }
+              } catch (Throwable t) { println "mirror hook skipped: ${t.message}" }
           }
-          beforeSettings { s ->
-              addMirror(s.pluginManagement.repositories)
-              addMirror(s.buildscript.repositories)
+          beforeSettings { st ->
+              fix(st.pluginManagement.repositories)
+              fix(st.buildscript.repositories)
+              try { fix(st.dependencyResolutionManagement.repositories) } catch (Throwable t) { }
           }
-          beforeProject { p ->
-              addMirror(p.buildscript.repositories)
-          }
-          allprojects {
-              addMirror(repositories)
-          }
+          beforeProject { p -> fix(p.buildscript.repositories) }
+          allprojects { fix(repositories) }
           GRADLE
           # شيل المسافات الزيادة اللي YAML بيضيفها قدام الأسطر
           sed -i 's/^          //' "$HOME/.gradle/init.d/00-central-mirror.gradle"
@@ -111,6 +115,45 @@ jobs:
             echo "systemProp.org.gradle.internal.http.socketTimeout=120000"
           } >> "$HOME/.gradle/gradle.properties"
           echo "--- init script ---"; cat "$HOME/.gradle/init.d/00-central-mirror.gradle"
+
+      # الحل لخطأ checkReleaseAarMetadata: مكتبات زي file_picker معمولة على Android 34
+      # بينما مكتباتها الداخلية محتاجة 35/36. بنرفع compileSdk لكل المكتبات إلى 36.
+      - name: Patch Android build (compileSdk 36 for plugins)
+        shell: bash
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -eu
+          F=android/build.gradle.kts
+          if [ ! -f "$F" ]; then echo "$F not found; skipping"; exit 0; fi
+          if grep -q ETSS-CI-COMPILESDK-FIX "$F"; then echo "already patched"; exit 0; fi
+          cat > /tmp/fix.kts <<'KTS'
+
+          // ETSS-CI-COMPILESDK-FIX
+          subprojects {
+              val forceCompileSdk: Project.() -> Unit = {
+                  if (name != "app") {
+                      try {
+                          val ext = extensions.findByName("android")
+                          val m = ext?.javaClass?.methods?.firstOrNull { it.name == "setCompileSdk" && it.parameterCount == 1 }
+                          if (m != null) {
+                              m.isAccessible = true
+                              m.invoke(ext, 36)
+                          }
+                      } catch (e: Exception) {
+                          println("compileSdk override skipped for $name: ${e.message}")
+                      }
+                  }
+              }
+              if (state.executed) {
+                  project.forceCompileSdk()
+              } else {
+                  afterEvaluate { project.forceCompileSdk() }
+              }
+          }
+          KTS
+          sed -i 's/^          //' /tmp/fix.kts
+          cat /tmp/fix.kts >> "$F"
+          echo "--- patched $F ---"; tail -n 30 "$F"
 
       - name: Restore release keystore (optional)
         shell: bash
@@ -156,18 +199,26 @@ jobs:
         continue-on-error: true
         run: flutter test
 
-      # لو حصل أي فشل شبكة مؤقت، يعيد البناء لحد 3 مرات (الكاش بيخلي المحاولة التانية أسرع)
+      # يعيد المحاولة فقط لو الفشل سببه الشبكة (429 / timeout ...). أي خطأ تاني بيوقف فوراً.
       - name: Build release APK
         shell: bash
         working-directory: ${{ env.APP_DIR }}
         run: |
           set -uo pipefail
           for attempt in 1 2 3; do
-            if flutter build apk --release --no-pub --target-platform android-arm,android-arm64; then
-              exit 0
+            if [ "$attempt" -eq 3 ]; then
+              echo "::warning::Last attempt: disabling the mirror and using the default repositories"
+              rm -f "$HOME/.gradle/init.d/00-central-mirror.gradle"
             fi
-            echo "::warning::Build attempt $attempt failed (likely network). Retrying..."
-            sleep $((attempt * 60))
+            flutter build apk --release --no-pub --target-platform android-arm,android-arm64 2>&1 | tee /tmp/build.log
+            rc=${PIPESTATUS[0]}
+            if [ "$rc" -eq 0 ]; then exit 0; fi
+            if ! grep -Eqi 'status code (4|5)[0-9][0-9]|Could not GET|Could not get resource|timed out|Connection (reset|refused)|Premature end of Content|SSLHandshake|UnknownHostException|Gradle threw an error while downloading' /tmp/build.log; then
+              echo "::error::Build failed for a non-network reason (see log above). Not retrying."
+              exit "$rc"
+            fi
+            echo "::warning::Build attempt $attempt failed because of the network. Retrying..."
+            sleep $((attempt * 30))
           done
           echo "::error::Build failed after 3 attempts"
           exit 1
